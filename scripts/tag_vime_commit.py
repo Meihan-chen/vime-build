@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Give current Vime latest images commit tags without rebuilding or moving latest."""
+"""Add commit tags to published Vime branch images."""
 
 import argparse
 import json
@@ -11,6 +11,8 @@ import subprocess
 
 IMAGE = "quay.io/ascend/vime"
 SOURCE = "https://github.com/vllm-project/vime"
+BRANCHES = ("ascend", "main")
+# Original Ascend aliases are used only to verify migrated, unlabeled images.
 VARIANTS = {
     "a2": ("vime-a2-latest", "ascend910b1"),
     "a3": ("vime-latest", "ascend910_9391"),
@@ -58,11 +60,11 @@ def check_destination(destination, expected_digest, registry):
     return digest is not None
 
 
-def plan_variant(variant, registry):
-    source_tag, soc = VARIANTS[variant]
-    source = f"{IMAGE}:{source_tag}"
+def plan_variant(variant, registry, *, upstream_branch):
+    legacy_tag, soc = VARIANTS[variant]
+    source = f"{IMAGE}:{upstream_branch}-{variant}"
     digest = registry.digest(source)
-    # Read the config by the captured digest, never by the mutable latest tag.
+    # Use the captured digest because the rolling tag can move during tagging.
     pinned_source = f"{IMAGE}@{digest}"
     config = registry.config(pinned_source)
     labels = config.get("config", {}).get("Labels") or {}
@@ -78,24 +80,38 @@ def plan_variant(variant, registry):
         or f"SOC_VERSION={soc}" not in (config.get("config", {}).get("Env") or [])
     ):
         raise ValueError(f"{source} does not match the expected {variant} SOC {soc}")
+    source_branch = labels.get("io.vime.source-branch")
+    if source_branch != upstream_branch:
+        migrated_ascend_image = (
+            upstream_branch == "ascend"
+            and source_branch is None
+            and registry.digest(f"{IMAGE}:{legacy_tag}", optional=True) == digest
+        )
+        if not migrated_ascend_image:
+            raise ValueError(
+                f"{source} has source branch {source_branch!r}, expected {upstream_branch!r}"
+            )
     commit = commit.lower()
-    destination = f"{IMAGE}:vime-{commit[:7]}-{variant}"
+    destination = f"{IMAGE}:{upstream_branch}-{commit[:7]}-{variant}"
     exists = check_destination(destination, digest, registry)
     return {
-        "variant": variant, "source": source, "pinned_source": pinned_source,
+        "upstream_branch": upstream_branch, "variant": variant,
+        "source": source, "pinned_source": pinned_source,
         "digest": digest, "commit": commit, "destination": destination,
         "status": "already_exists" if exists else "ready",
     }
 
 
-def retag(variant, *, publish=False, registry=None):
+def retag(variant, *, upstream_branch="ascend", publish=False, registry=None):
+    if upstream_branch not in BRANCHES:
+        raise ValueError(f"Unsupported upstream branch: {upstream_branch}")
     if variant not in ("all", *VARIANTS):
         raise ValueError(f"Unsupported variant: {variant}")
     if registry is None:
         registry = Registry()
     variants = list(VARIANTS) if variant == "all" else [variant]
     # Preflight all selected variants before adding any tag.
-    plans = [plan_variant(name, registry) for name in variants]
+    plans = [plan_variant(name, registry, upstream_branch=upstream_branch) for name in variants]
     if publish:
         for plan in plans:
             # Recheck in case another publisher added a tag during the preflight.
@@ -111,11 +127,12 @@ def retag(variant, *, publish=False, registry=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--upstream-branch", choices=BRANCHES, default="ascend")
     parser.add_argument("--variant", choices=("all", *VARIANTS), default="all")
     parser.add_argument("--publish", action="store_true", help="Create commit tags; default is read-only preview")
     args = parser.parse_args()
     try:
-        plans = retag(args.variant, publish=args.publish)
+        plans = retag(args.variant, upstream_branch=args.upstream_branch, publish=args.publish)
     except (ValueError, RuntimeError, KeyError, OSError) as exc:
         parser.error(str(exc))
     print(json.dumps(plans, indent=2))
@@ -127,12 +144,13 @@ def main():
             for plan in plans:
                 stream.write(
                     f"### {plan['variant'].upper()}: {plan['status']}\n\n"
+                    f"- Upstream branch: `{plan['upstream_branch']}`\n"
                     f"- Source tag: `{plan['source']}`\n"
                     f"- Captured image: `{plan['pinned_source']}`\n"
                     f"- Vime commit: `{plan['commit']}`\n"
                     f"- Destination: `{plan['destination']}`\n\n"
                 )
-            stream.write("Latest tags and the image contents are unchanged.\n")
+            stream.write("The commit tags refer to the captured branch image digests.\n")
 
 
 if __name__ == "__main__":

@@ -3,6 +3,14 @@ name: Build Vime NPU image
 on:
   workflow_dispatch:
     inputs:
+      upstream_branch:
+        description: Source branch in vllm-project/vime
+        required: true
+        type: choice
+        default: ascend
+        options:
+          - ascend
+          - main
       variant:
         description: Ascend hardware variant (linux/arm64)
         required: true
@@ -19,29 +27,29 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: vime-npu-image-publish
-  cancel-in-progress: false
-
 env:
   IMAGE: quay.io/ascend/vime
   UPSTREAM_REPOSITORY: vllm-project/vime
-  UPSTREAM_BRANCH: ascend
 
 jobs:
   build-and-publish:
-    name: Build and publish linux/arm64 (${{ matrix.variant }})
+    name: Build and publish linux/arm64 (${{ matrix.upstream_branch }}-${{ matrix.variant }})
     strategy:
       fail-fast: false
       matrix:
-        # Keep A5 manual-only for now.
-        variant: ${{ fromJSON('{"scheduled":["a3","a2"],"all":["a3","a2","a5"],"a2":["a2"],"a3":["a3"],"a5":["a5"]}')[github.event_name == 'schedule' && 'scheduled' || inputs.variant || 'all'] }}
+        upstream_branch:
+          - ${{ github.event_name == 'workflow_dispatch' && inputs.upstream_branch || 'ascend' }}
+        variant: ${{ fromJSON('{"all":["a2","a3","a5"],"a2":["a2"],"a3":["a3"],"a5":["a5"]}')[github.event_name == 'workflow_dispatch' && inputs.variant || 'all'] }}
+    concurrency:
+      group: vime-npu-image-publish-${{ matrix.upstream_branch }}-${{ matrix.variant }}
+      cancel-in-progress: false
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 360
     env:
+      UPSTREAM_BRANCH: ${{ matrix.upstream_branch }}
       VARIANT: ${{ matrix.variant }}
       SOC_VERSION: ${{ fromJSON('{"a2":"ascend910b1","a3":"ascend910_9391","a5":"ascend950dt_9582"}')[matrix.variant] }}
-      TARGET_TAG: ${{ fromJSON('{"a2":"vime-a2-latest","a3":"vime-latest","a5":"vime-a5-latest"}')[matrix.variant] }}
+      TARGET_TAG: ${{ format('{0}-{1}', matrix.upstream_branch, matrix.variant) }}
 
     steps:
       - name: Check out build configuration
@@ -55,6 +63,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          case "${UPSTREAM_BRANCH}" in
+            ascend|main) ;;
+            *) echo "::error::Unsupported upstream branch: ${UPSTREAM_BRANCH}"; exit 1 ;;
+          esac
           source_sha="$(
             gh api "repos/${UPSTREAM_REPOSITORY}/branches/${UPSTREAM_BRANCH}" \
               --jq '.commit.sha'
@@ -78,6 +90,10 @@ jobs:
       - name: Prepare the upstream Dockerfile
         run: |
           set -euo pipefail
+          if [[ ! -f upstream/docker/Dockerfile.npu ]]; then
+            echo "::error::${UPSTREAM_REPOSITORY}:${UPSTREAM_BRANCH} does not have docker/Dockerfile.npu at the selected commit."
+            exit 1
+          fi
           if grep -Eq '^ARG VIME_COMMIT(=|$)' upstream/docker/Dockerfile.npu; then
             echo "Upstream Dockerfile already supports VIME_COMMIT."
           else
@@ -168,6 +184,7 @@ jobs:
           remote_base_image_tag=""
           remote_base_image_digest=""
           remote_revision=""
+          remote_source_branch=""
           remote_soc_version=""
           base_image_digest="${BASE_IMAGE_DIGEST}"
           if image_json="$(
@@ -176,6 +193,10 @@ jobs:
           )"; then
             remote_revision="$(
               jq -r '.config.Labels["org.opencontainers.image.revision"] // empty' \
+                <<< "${image_json}"
+            )"
+            remote_source_branch="$(
+              jq -r '.config.Labels["io.vime.source-branch"] // empty' \
                 <<< "${image_json}"
             )"
             remote_base_image_repository="$(
@@ -196,7 +217,15 @@ jobs:
             )"
           fi
 
-          if [[ "${remote_revision}" == "${SOURCE_SHA}" && \
+          # Ascend tags copied from the original latest images have no branch label.
+          branch_matches=false
+          if [[ "${remote_source_branch}" == "${UPSTREAM_BRANCH}" ||
+                ( "${UPSTREAM_BRANCH}" == "ascend" && -z "${remote_source_branch}" ) ]]; then
+            branch_matches=true
+          fi
+
+          if [[ "${branch_matches}" == "true" && \
+                "${remote_revision}" == "${SOURCE_SHA}" && \
                 "${remote_base_image_repository}" == "${BASE_IMAGE_REPOSITORY}" && \
                 "${remote_base_image_tag}" == "${BASE_IMAGE_TAG}" && \
                 "${remote_base_image_digest}" == "${base_image_digest}" && \
@@ -206,6 +235,7 @@ jobs:
           else
             echo "should_build=true" >> "${GITHUB_OUTPUT}"
             echo "${TARGET_TAG} is stale:"
+            echo "  branch: ${remote_source_branch:-unknown} -> ${UPSTREAM_BRANCH}"
             echo "  revision: ${remote_revision:-unknown} -> ${SOURCE_SHA}"
             echo "  base repository: ${remote_base_image_repository:-unknown} -> ${BASE_IMAGE_REPOSITORY}"
             echo "  base tag: ${remote_base_image_tag:-unknown} -> ${BASE_IMAGE_TAG}"
@@ -272,6 +302,7 @@ jobs:
             --build-arg "VIME_COMMIT=${SOURCE_SHA}" \
             --label "org.opencontainers.image.source=https://github.com/${UPSTREAM_REPOSITORY}" \
             --label "org.opencontainers.image.revision=${SOURCE_SHA}" \
+            --label "io.vime.source-branch=${UPSTREAM_BRANCH}" \
             --label "io.vime.base-image-tag=${BASE_IMAGE_TAG}" \
             --label "io.vime.base-image-repository=${BASE_IMAGE%%@*}" \
             --label "io.vime.base-image-digest=${BASE_IMAGE_DIGEST}" \
@@ -292,35 +323,10 @@ jobs:
           echo "digest=${digest}" >> "${GITHUB_OUTPUT}"
           echo "Built ${IMAGE}@${digest} for ${TARGET_TAG} from ${SOURCE_SHA}"
 
-      - name: Verify upstream HEAD before promotion
+      - name: Verify built image before promotion
         if: steps.plan.outputs.should_build == 'true'
-        id: promote
         env:
           BUILD_DIGEST: ${{ steps.build.outputs.digest }}
-          GH_TOKEN: ${{ github.token }}
-          SOURCE_SHA: ${{ steps.upstream.outputs.source_sha }}
-        run: |
-          set -euo pipefail
-          current_sha="$(
-            gh api "repos/${UPSTREAM_REPOSITORY}/branches/${UPSTREAM_BRANCH}" \
-              --jq '.commit.sha'
-          )"
-          source_sha="${SOURCE_SHA}"
-          if [[ "${current_sha}" != "${source_sha}" ]]; then
-            echo "Skip stale promotion: upstream moved from ${source_sha} to ${current_sha}."
-            echo "promoted=false" >> "${GITHUB_OUTPUT}"
-            exit 0
-          fi
-
-          docker buildx imagetools create \
-            --prefer-index=false \
-            --tag "${IMAGE}:${TARGET_TAG}" \
-            "${IMAGE}@${BUILD_DIGEST}"
-          echo "promoted=true" >> "${GITHUB_OUTPUT}"
-
-      - name: Verify published image
-        if: steps.promote.outputs.promoted == 'true'
-        env:
           SOURCE_SHA: ${{ steps.upstream.outputs.source_sha }}
           BASE_IMAGE_REPOSITORY: ${{ steps.base.outputs.repository }}
           BASE_IMAGE_TAG: ${{ steps.base.outputs.tag }}
@@ -328,7 +334,7 @@ jobs:
         run: |
           set -euo pipefail
           image_json="$(
-            docker buildx imagetools inspect "${IMAGE}:${TARGET_TAG}" \
+            docker buildx imagetools inspect "${IMAGE}@${BUILD_DIGEST}" \
               --format '{{json .Image}}'
           )"
           architecture="$(jq -r '.architecture' <<< "${image_json}")"
@@ -348,6 +354,10 @@ jobs:
             jq -r '.config.Labels["org.opencontainers.image.revision"] // empty' \
               <<< "${image_json}"
           )"
+          source_branch="$(
+            jq -r '.config.Labels["io.vime.source-branch"] // empty' \
+              <<< "${image_json}"
+          )"
           soc_version="$(
             jq -r '.config.Labels["io.vime.soc-version"] // empty' \
               <<< "${image_json}"
@@ -356,14 +366,51 @@ jobs:
             jq -r '[.config.Env[] | select(startswith("SOC_VERSION="))][0] // "" | sub("^SOC_VERSION="; "")' \
               <<< "${image_json}"
           )"
-          [[ "${architecture}" == "arm64" ]]
-          [[ "${revision}" == "${SOURCE_SHA}" ]]
-          [[ "${base_image_repository}" == "${BASE_IMAGE_REPOSITORY}" ]]
-          [[ "${base_image_tag}" == "${BASE_IMAGE_TAG}" ]]
-          [[ "${base_image_digest}" == "${BASE_IMAGE_DIGEST}" ]]
-          [[ "${soc_version}" == "${SOC_VERSION}" ]]
-          [[ "${runtime_soc_version}" == "${SOC_VERSION}" ]]
-          echo "Published ${IMAGE}:${TARGET_TAG} (${architecture}, ${revision}, ${SOC_VERSION})"
+          if [[ "${source_branch}" != "${UPSTREAM_BRANCH}" ]]; then
+            echo "::error::Image source branch is '${source_branch}', expected '${UPSTREAM_BRANCH}'."
+            exit 1
+          fi
+          if [[ "${architecture}" != "arm64" ||
+                "${revision}" != "${SOURCE_SHA}" ||
+                "${base_image_repository}" != "${BASE_IMAGE_REPOSITORY}" ||
+                "${base_image_tag}" != "${BASE_IMAGE_TAG}" ||
+                "${base_image_digest}" != "${BASE_IMAGE_DIGEST}" ||
+                "${soc_version}" != "${SOC_VERSION}" ||
+                "${runtime_soc_version}" != "${SOC_VERSION}" ]]; then
+            echo "::error::Built image metadata does not match the selected revision, base image, platform, or SoC."
+            exit 1
+          fi
+
+      - name: Verify upstream HEAD before promotion
+        if: steps.plan.outputs.should_build == 'true'
+        env:
+          BUILD_DIGEST: ${{ steps.build.outputs.digest }}
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ steps.upstream.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          current_sha="$(
+            gh api "repos/${UPSTREAM_REPOSITORY}/branches/${UPSTREAM_BRANCH}" \
+              --jq '.commit.sha'
+          )"
+          if [[ "${current_sha}" != "${SOURCE_SHA}" ]]; then
+            echo "Skip stale promotion: ${UPSTREAM_BRANCH} moved from ${SOURCE_SHA} to ${current_sha}."
+            exit 0
+          fi
+
+          docker buildx imagetools create \
+            --prefer-index=false \
+            --tag "${IMAGE}:${TARGET_TAG}" \
+            "${IMAGE}@${BUILD_DIGEST}"
+          published_digest="$(
+            docker buildx imagetools inspect "${IMAGE}:${TARGET_TAG}" \
+              --format '{{json .Manifest}}' | jq -er '.digest'
+          )"
+          if [[ "${published_digest}" != "${BUILD_DIGEST}" ]]; then
+            echo "::error::${IMAGE}:${TARGET_TAG} has digest ${published_digest}, expected ${BUILD_DIGEST}."
+            exit 1
+          fi
+          echo "Published ${IMAGE}:${TARGET_TAG} at ${BUILD_DIGEST} (${UPSTREAM_BRANCH}, ${SOURCE_SHA}, ${SOC_VERSION})"
 
       - name: Log out of Quay
         if: always() && steps.plan.outputs.should_build == 'true'

@@ -20,6 +20,8 @@ class RegistryFixture:
         self.tags = {
             f"{IMAGE}:vime-latest": A3_DIGEST, f"{IMAGE}:vime-a2-latest": A2_DIGEST,
             f"{IMAGE}:vime-a5-latest": A5_DIGEST,
+            f"{IMAGE}:ascend-a3": A3_DIGEST, f"{IMAGE}:ascend-a2": A2_DIGEST,
+            f"{IMAGE}:ascend-a5": A5_DIGEST,
         }
         self.configs = {}
         for digest, soc in [
@@ -64,17 +66,21 @@ class RetagTests(unittest.TestCase):
     def test_default_preview_has_no_writes(self):
         result = self.module.retag("all", registry=self.registry)
         self.assertEqual([row["destination"] for row in result], [
-            f"{IMAGE}:vime-8a940bf-a2", f"{IMAGE}:vime-8a940bf-a3",
-            f"{IMAGE}:vime-8a940bf-a5",
+            f"{IMAGE}:ascend-8a940bf-a2", f"{IMAGE}:ascend-8a940bf-a3",
+            f"{IMAGE}:ascend-8a940bf-a5",
+        ])
+        self.assertEqual([row["source"] for row in result], [
+            f"{IMAGE}:ascend-a2", f"{IMAGE}:ascend-a3", f"{IMAGE}:ascend-a5",
         ])
         self.assertEqual(self.registry.writes, [])
 
     def test_publish_reuses_digest_and_preserves_latest(self):
         result = self.module.retag("a3", publish=True, registry=self.registry)
         self.assertEqual(self.registry.writes, [
-            (f"{IMAGE}@{A3_DIGEST}", f"{IMAGE}:vime-8a940bf-a3"),
+            (f"{IMAGE}@{A3_DIGEST}", f"{IMAGE}:ascend-8a940bf-a3"),
         ])
         self.assertEqual(self.registry.tags[f"{IMAGE}:vime-latest"], A3_DIGEST)
+        self.assertEqual(self.registry.tags[f"{IMAGE}:ascend-a3"], A3_DIGEST)
         self.assertEqual(result[0]["status"], "published")
         self.assertEqual(result[0]["commit"], COMMIT)
 
@@ -82,28 +88,28 @@ class RetagTests(unittest.TestCase):
         original = self.registry.config
 
         def moving_latest(ref):
-            self.registry.tags[f"{IMAGE}:vime-latest"] = OTHER_DIGEST
+            self.registry.tags[f"{IMAGE}:ascend-a3"] = OTHER_DIGEST
             return original(ref)
 
         self.registry.config = moving_latest
         self.module.retag("a3", publish=True, registry=self.registry)
         self.assertEqual(self.registry.writes[0][0], f"{IMAGE}@{A3_DIGEST}")
-        self.assertEqual(self.registry.tags[f"{IMAGE}:vime-latest"], OTHER_DIGEST)
+        self.assertEqual(self.registry.tags[f"{IMAGE}:ascend-a3"], OTHER_DIGEST)
 
     def test_same_destination_digest_is_idempotent(self):
-        self.registry.tags[f"{IMAGE}:vime-8a940bf-a3"] = A3_DIGEST
+        self.registry.tags[f"{IMAGE}:ascend-8a940bf-a3"] = A3_DIGEST
         result = self.module.retag("a3", publish=True, registry=self.registry)
         self.assertEqual(self.registry.writes, [])
         self.assertEqual(result[0]["status"], "already_exists")
 
     def test_existing_tag_with_different_digest_is_never_overwritten(self):
-        self.registry.tags[f"{IMAGE}:vime-8a940bf-a3"] = OTHER_DIGEST
+        self.registry.tags[f"{IMAGE}:ascend-8a940bf-a3"] = OTHER_DIGEST
         with self.assertRaisesRegex(ValueError, "different digest"):
             self.module.retag("a3", publish=True, registry=self.registry)
         self.assertEqual(self.registry.writes, [])
 
     def test_all_variants_are_preflighted_before_any_write(self):
-        self.registry.tags[f"{IMAGE}:vime-8a940bf-a3"] = OTHER_DIGEST
+        self.registry.tags[f"{IMAGE}:ascend-8a940bf-a3"] = OTHER_DIGEST
         with self.assertRaises(ValueError):
             self.module.retag("all", publish=True, registry=self.registry)
         self.assertEqual(self.registry.writes, [])
@@ -111,8 +117,38 @@ class RetagTests(unittest.TestCase):
     def test_each_variant_uses_its_own_recorded_commit(self):
         self.registry.configs[f"{IMAGE}@{A2_DIGEST}"]["config"]["Labels"]["org.opencontainers.image.revision"] = "d" * 40
         result = self.module.retag("all", registry=self.registry)
-        self.assertEqual(result[0]["destination"], f"{IMAGE}:vime-ddddddd-a2")
-        self.assertEqual(result[1]["destination"], f"{IMAGE}:vime-8a940bf-a3")
+        self.assertEqual(result[0]["destination"], f"{IMAGE}:ascend-ddddddd-a2")
+        self.assertEqual(result[1]["destination"], f"{IMAGE}:ascend-8a940bf-a3")
+
+    def test_main_commit_tag_uses_main_image_and_namespace(self):
+        config = self.registry.config(f"{IMAGE}@{A2_DIGEST}")
+        config["config"]["Labels"]["io.vime.source-branch"] = "main"
+        self.registry.configs[f"{IMAGE}@{OTHER_DIGEST}"] = config
+        self.registry.tags[f"{IMAGE}:main-a2"] = OTHER_DIGEST
+        result = self.module.retag("a2", upstream_branch="main", publish=True, registry=self.registry)
+        self.assertEqual(result[0]["source"], f"{IMAGE}:main-a2")
+        self.assertEqual(self.registry.writes, [
+            (f"{IMAGE}@{OTHER_DIGEST}", f"{IMAGE}:main-8a940bf-a2"),
+        ])
+
+    def test_main_rejects_a_migrated_ascend_image_without_branch_metadata(self):
+        self.registry.tags[f"{IMAGE}:main-a2"] = A2_DIGEST
+        with self.assertRaisesRegex(ValueError, "source branch"):
+            self.module.retag("a2", upstream_branch="main", publish=True, registry=self.registry)
+        self.assertEqual(self.registry.writes, [])
+
+    def test_unlabeled_ascend_image_requires_matching_legacy_digest(self):
+        self.registry.tags[f"{IMAGE}:vime-a2-latest"] = OTHER_DIGEST
+        with self.assertRaisesRegex(ValueError, "source branch"):
+            self.module.retag("a2", publish=True, registry=self.registry)
+        self.assertEqual(self.registry.writes, [])
+
+    def test_branch_mismatch_is_rejected_even_when_legacy_digest_matches(self):
+        labels = self.registry.configs[f"{IMAGE}@{A2_DIGEST}"]["config"]["Labels"]
+        labels["io.vime.source-branch"] = "main"
+        with self.assertRaisesRegex(ValueError, "source branch"):
+            self.module.retag("a2", publish=True, registry=self.registry)
+        self.assertEqual(self.registry.writes, [])
 
     def test_missing_or_invalid_revision_is_rejected(self):
         labels = self.registry.configs[f"{IMAGE}@{A3_DIGEST}"]["config"]["Labels"]
@@ -162,13 +198,13 @@ class RetagTests(unittest.TestCase):
     def test_a5_publishes_its_own_digest_and_preserves_latest(self):
         plans = self.module.retag("a5", publish=True, registry=self.registry)
         self.assertEqual(self.registry.writes, [
-            (f"{IMAGE}@{A5_DIGEST}", f"{IMAGE}:vime-8a940bf-a5"),
+            (f"{IMAGE}@{A5_DIGEST}", f"{IMAGE}:ascend-8a940bf-a5"),
         ])
         self.assertEqual(self.registry.tags[f"{IMAGE}:vime-a5-latest"], A5_DIGEST)
         self.assertEqual(plans[0]["variant"], "a5")
 
     def test_a5_collision_blocks_all_variants_before_any_write(self):
-        self.registry.tags[f"{IMAGE}:vime-8a940bf-a5"] = OTHER_DIGEST
+        self.registry.tags[f"{IMAGE}:ascend-8a940bf-a5"] = OTHER_DIGEST
         with self.assertRaisesRegex(ValueError, "different digest"):
             self.module.retag("all", publish=True, registry=self.registry)
         self.assertEqual(self.registry.writes, [])

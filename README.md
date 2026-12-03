@@ -1,25 +1,27 @@
 # vime-build
 
-Builds the Vime Ascend NPU image from the
-[`vllm-project/vime`](https://github.com/vllm-project/vime/tree/ascend)
-`ascend` branch and publishes three ARM64 variants:
+Builds ARM64 Vime NPU images from
+[`vllm-project/vime`](https://github.com/vllm-project/vime) and publishes them to
+`quay.io/ascend/vime` by upstream branch and hardware variant.
 
-```text
-Atlas A3: quay.io/ascend/vime:vime-latest
-Atlas A2: quay.io/ascend/vime:vime-a2-latest
-Atlas A5: quay.io/ascend/vime:vime-a5-latest
-```
+| Upstream branch | A2 | A3 | A5 |
+| --- | --- | --- | --- |
+| `ascend` | `ascend-a2` | `ascend-a3` | `ascend-a5` |
+| `main` | `main-a2` | `main-a3` | `main-a5` |
 
-The daily Vime build publishes only latest tags. Commit tags can be added to
-existing images using the separate manual workflow described below.
+The old `vime-a2-latest`, `vime-latest`, and `vime-a5-latest` tags remain
+historical references. The build publishes updates to the branch tags above.
 
 ## Triggering
 
-[The workflow](.github/workflows/build-vime-npu.yml) polls the upstream branch
-once per day at 18:17 UTC (02:17 Asia/Shanghai) for A2 and A3. For manual runs
-from the Actions page, choose `a2`, `a3`, `a5`, or `all` (default, includes
-all three variants). Each run checks out a pinned Vime commit and reads the
-base-image repository and tag from that checkout's `docker/Dockerfile.npu`.
+[The workflow](.github/workflows/build-vime-npu.yml) polls the upstream
+`ascend` branch once per day at 18:17 UTC (02:17 Asia/Shanghai) for A2, A3,
+and A5. For manual runs, select `upstream_branch=ascend` or `main`, and
+`variant=a2`, `a3`, `a5`, or `all`. The defaults are `ascend` and `all`.
+Building `main` requires `docker/Dockerfile.npu` on that branch.
+
+Each build checks out a pinned commit of the selected branch and reads the
+base-image repository and tag from its `docker/Dockerfile.npu`.
 For each variant it changes only the trailing hardware suffix (`-a2`, `-a3`,
 or `-a5`), preserving the Dockerfile's repository and version/commit prefix. It
 resolves that tag to a digest and builds `FROM` the immutable digest. Each
@@ -49,10 +51,10 @@ in the workflow file.
 ## Publishing behavior
 
 The A2, A3 and A5 matrix jobs run natively on GitHub's `ubuntu-24.04-arm` runners
-and produce only `linux/arm64`. Each job pushes its completed result by digest
-without a visible temporary tag, then rechecks both the upstream Vime HEAD and
-resolved base-image digest before moving its latest tag to that digest. A build
-that became stale while running is not promoted.
+and produce `linux/arm64` images. Each job pushes its result by digest and
+verifies the image metadata, including `io.vime.source-branch`. It checks the
+selected branch's HEAD before updating the branch tag and verifies the published
+digest. A build that became stale while running is not promoted.
 
 Until the upstream Dockerfile natively supports the required build arguments,
 the job applies compatibility patches so `/root/vime` is checked out at the
@@ -65,49 +67,51 @@ The image is large, so the workflow reclaims preinstalled SDK space before
 building. If the standard runner still runs out of disk, switch the job to an
 ARM64 runner with a larger disk.
 
-## Manually tag current Vime latest images with their commit
+## Manually add commit tags to published Vime branch images
 
 [`tag-vime-commit.yml`](.github/workflows/tag-vime-commit.yml), **Tag Vime latest
-with commit**, runs only through `workflow_dispatch`. Select `variant=all`,
-`a2`, `a3`, or `a5`. The default `publish=false` previews the operation; set
+with commit**, runs only through `workflow_dispatch`. Select the upstream branch
+and `variant=all`, `a2`, `a3`, or `a5`. The default `publish=false` previews the operation. Set
 `publish=true` to create tags using the existing `QUAY_USERNAME` / `QUAY_TOKEN`
 Secrets for `quay.io/ascend/vime`.
 
-| Variant | Source tag | New tag |
+| Upstream branch | Example source tag | Example commit tag |
 | --- | --- | --- |
-| A2 | `quay.io/ascend/vime:vime-a2-latest` | `quay.io/ascend/vime:vime-<Vime-first-7-SHA>-a2` |
-| A3 | `quay.io/ascend/vime:vime-latest` | `quay.io/ascend/vime:vime-<Vime-first-7-SHA>-a3` |
-| A5 | `quay.io/ascend/vime:vime-a5-latest` | `quay.io/ascend/vime:vime-<Vime-first-7-SHA>-a5` |
+| `ascend` | `ascend-a2` | `ascend-<Vime-first-7-SHA>-a2` |
+| `main` | `main-a2` | `main-<Vime-first-7-SHA>-a2` |
 
 The SHA comes from the published image's full `org.opencontainers.image.revision`
 label, not the current GitHub branch HEAD or the vLLM/Ascend dependency versions.
 The script captures the source digest first, then reads metadata and creates the
-new tag from that immutable digest. It does not build, pull image layers, change
-the contents/labels, or move/delete either latest tag. Both references identify
-the same image; a later daily build may move latest while the commit tag remains.
+new tag from that immutable digest. The branch tag can advance while the
+commit tag continues to identify the captured image.
+
+The source branch comes from the image label. An unlabeled Ascend image is
+accepted during migration if its digest matches the original Ascend alias for
+that hardware variant.
 
 All selected variants are checked before any write. A missing/invalid revision,
-unexpected source/platform/SOC, or a destination pointing to another digest
+unexpected source/branch/platform/SOC, or a destination pointing to another digest
 fails explicitly. An already matching destination is a successful no-op. A
 different digest is never overwritten, even when the commit is unchanged but
-dependencies were rebuilt. If A2/A3/A5 latest images contain different commits,
+dependencies were rebuilt. If the A2/A3/A5 images contain different commits,
 each gets its own correctly derived tag, shown in the Actions summary.
 
-Preview the current latest images:
+Preview the current Ascend images:
 
 ```bash
 gh workflow run tag-vime-commit.yml --repo Meihan-chen/vime-build \
-  -f variant=all -f publish=false
+  -f upstream_branch=ascend -f variant=all -f publish=false
 ```
 
 Publish the commit tags manually:
 
 ```bash
 gh workflow run tag-vime-commit.yml --repo Meihan-chen/vime-build \
-  -f variant=all -f publish=true
+  -f upstream_branch=ascend -f variant=all -f publish=true
 ```
 
-Each run snapshots latest afresh. A preview does not freeze a later run's
+Each run snapshots the selected branch tags afresh. A preview does not freeze a later run's
 source. Inspect the summary for the full source SHA, digest and destination.
 
 ## Independent pinned vLLM Ascend builds
@@ -149,8 +153,8 @@ already exist. For example, if the Vime Dockerfile declares
 `v0.32.0-bf07462-a3`, first build Ascend commit
 `bf074627d11b65dfb41720355ba2c08725c0e0d1` with `variant=a5` and `publish=true`
 to create `quay.io/atlas-ci/vllm-ascend:v0.32.0-bf07462-a5`. The workflows remain
-independent. Create `vime-a5-latest` before running commit tagging with `all`;
-that workflow checks every selected source before creating any tags.
+independent. Commit tagging with `all` requires all three source tags for the
+selected branch.
 
 ### Separate atlas-ci credentials
 

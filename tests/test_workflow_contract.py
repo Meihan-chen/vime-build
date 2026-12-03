@@ -1,6 +1,9 @@
 import json
+import os
 from pathlib import Path
 import re
+import subprocess
+import textwrap
 import unittest
 
 
@@ -44,34 +47,50 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("runs-on: ubuntu-24.04-arm", workflow)
         self.assertIn("--platform linux/arm64", workflow)
 
-    def test_manual_variant_filters_matrix_and_scheduled_runs_exclude_a5(self) -> None:
+    def test_manual_variant_filters_matrix_and_schedule_selects_all_variants(self) -> None:
         workflow = self.workflow()
         self.assertRegex(
             workflow,
-            r"workflow_dispatch:\n    inputs:\n      variant:\n"
+            r"\n      variant:\n"
             r"(?:        [^\n]+\n)*?        type: choice\n"
             r"        default: all\n        options:\n"
             r"          - all\n          - a2\n          - a3\n          - a5\n",
         )
         selection = re.search(
             r"variant: .*fromJSON\('([^']+)'\)"
-            r"\[github\.event_name == 'schedule' && 'scheduled' \|\| inputs\.variant \|\| 'all'\]",
+            r"\[github\.event_name == 'workflow_dispatch' && inputs\.variant \|\| 'all'\]",
             workflow,
         )
-        self.assertIsNotNone(selection, "build matrix must select A2/A3 on schedule and honor manual choices")
+        self.assertIsNotNone(selection, "build matrix must select A2/A3/A5 on schedule and honor manual choices")
         self.assertEqual(json.loads(selection.group(1)), {
-            "scheduled": ["a3", "a2"],
-            "all": ["a3", "a2", "a5"],
+            "all": ["a2", "a3", "a5"],
             "a2": ["a2"],
             "a3": ["a3"],
             "a5": ["a5"],
         })
 
+    def test_both_vime_workflows_offer_manual_branch_selection(self) -> None:
+        tag_workflow = (ROOT / ".github/workflows/tag-vime-commit.yml").read_text()
+        for workflow in (self.workflow(), tag_workflow):
+            self.assertIsNotNone(re.search(
+                r"\n      upstream_branch:\n(?:        [^\n]+\n)*?"
+                r"        type: choice\n        default: ascend\n"
+                r"        options:\n          - ascend\n          - main\n",
+                workflow,
+            ))
+        self.assertIn('--upstream-branch "${UPSTREAM_BRANCH}"', tag_workflow)
+
+    def test_scheduled_build_branch_is_ascend_and_target_includes_branch(self) -> None:
+        workflow = self.workflow()
+        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.upstream_branch || 'ascend'", workflow)
+        self.assertIn("UPSTREAM_BRANCH: ${{ matrix.upstream_branch }}", workflow)
+        self.assertIn("TARGET_TAG: ${{ format('{0}-{1}', matrix.upstream_branch, matrix.variant) }}", workflow)
+        self.assertNotRegex(workflow, r"vime(?:-a[235])?-latest")
+
     def test_defines_a3_a2_and_a5_build_variants(self) -> None:
         workflow = self.workflow()
 
         expected = {
-            "TARGET_TAG": {"a2": "vime-a2-latest", "a3": "vime-latest", "a5": "vime-a5-latest"},
             "SOC_VERSION": {"a2": "ascend910b1", "a3": "ascend910_9391", "a5": "ascend950dt_9582"},
         }
         for env, mapping in expected.items():
@@ -82,15 +101,63 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("Resolve base image from the pinned Dockerfile", workflow)
         self.assertIn("--build-arg \"BASE_IMAGE_REF=${base_image_ref}\"", workflow)
 
-    def test_publishes_only_the_selected_latest_tags(self) -> None:
+    def test_publishes_only_the_selected_branch_tags(self) -> None:
         workflow = self.workflow()
 
         self.assertIn("IMAGE: quay.io/ascend/vime", workflow)
         self.assertIn('${IMAGE}:${TARGET_TAG}', workflow)
         self.assertIn("push-by-digest=true", workflow)
         self.assertIn("docker buildx imagetools create", workflow)
-        self.assertNotRegex(workflow, r"ascend-.*sha")
         self.assertNotRegex(workflow, r"vime-[0-9a-f]{7,40}")
+
+    def test_branch_label_is_verified_before_the_rolling_tag_is_moved(self) -> None:
+        workflow = self.workflow()
+        verify = workflow.find("- name: Verify built image before promotion")
+        promote = workflow.find("- name: Verify upstream HEAD before promotion")
+        self.assertGreaterEqual(verify, 0)
+        self.assertLess(verify, promote)
+        self.assertIn('--label "io.vime.source-branch=${UPSTREAM_BRANCH}"', workflow)
+        self.assertIn('io.vime.source-branch', workflow[verify:promote])
+
+    def test_image_metadata_with_wrong_branch_fails_verification(self) -> None:
+        step = self.workflow().split("- name: Verify built image before promotion\n", 1)[1]
+        step = step.split("\n      - name:", 1)[0]
+        script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        digest = "sha256:" + "a" * 64
+        config = {
+            "architecture": "arm64",
+            "os": "linux",
+            "config": {
+                "Labels": {
+                    "org.opencontainers.image.revision": "b" * 40,
+                    "io.vime.source-branch": "ascend",
+                    "io.vime.base-image-repository": "quay.io/atlas-ci/vllm-ascend",
+                    "io.vime.base-image-tag": "v0.32.0-bf07462-a2",
+                    "io.vime.base-image-digest": digest,
+                    "io.vime.soc-version": "ascend910b1",
+                },
+                "Env": ["SOC_VERSION=ascend910b1"],
+            },
+        }
+        result = subprocess.run(
+            ["bash", "-c", 'docker() { printf "%s\\n" "$IMAGE_CONFIG"; }\n' + script],
+            env={
+                **os.environ,
+                "IMAGE_CONFIG": json.dumps(config),
+                "IMAGE": "quay.io/ascend/vime",
+                "BUILD_DIGEST": digest,
+                "SOURCE_SHA": "b" * 40,
+                "UPSTREAM_BRANCH": "main",
+                "BASE_IMAGE_REPOSITORY": "quay.io/atlas-ci/vllm-ascend",
+                "BASE_IMAGE_TAG": "v0.32.0-bf07462-a2",
+                "BASE_IMAGE_DIGEST": digest,
+                "SOC_VERSION": "ascend910b1",
+            },
+            text=True,
+            capture_output=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("source branch", result.stdout + result.stderr)
 
     def test_both_manual_workflows_offer_a5(self) -> None:
         for name in ("build-vllm-ascend.yml", "tag-vime-commit.yml"):
@@ -128,7 +195,7 @@ class WorkflowContractTests(unittest.TestCase):
         workflow = self.workflow()
 
         self.assertIn("Verify upstream HEAD before promotion", workflow)
-        self.assertRegex(workflow, r"if .*current_sha.*source_sha")
+        self.assertRegex(workflow, r"if .*current_sha.*SOURCE_SHA")
         self.assertIn("Skip stale promotion", workflow)
 
     def test_logs_in_with_repository_secrets_and_password_stdin(self) -> None:

@@ -1,11 +1,19 @@
 name: Tag Vime latest with commit
-run-name: Tag Vime latest (${{ inputs.variant }}, publish=${{ inputs.publish }})
+run-name: Tag Vime ${{ inputs.upstream_branch }} (${{ inputs.variant }}, publish=${{ inputs.publish }})
 
 on:
   workflow_dispatch:
     inputs:
+      upstream_branch:
+        description: Source branch of the published Vime image
+        required: true
+        type: choice
+        default: ascend
+        options:
+          - ascend
+          - main
       variant:
-        description: Which existing Vime latest images to tag
+        description: Which hardware variants to tag
         required: true
         type: choice
         default: all
@@ -15,7 +23,7 @@ on:
           - a3
           - a5
       publish:
-        description: Create commit tags (false previews the current latest digests only)
+        description: Create commit tags (false previews the current branch image digests)
         required: true
         type: boolean
         default: false
@@ -53,13 +61,14 @@ jobs:
           printf '%s' "${QUAY_TOKEN}" | \
             docker login quay.io --username "${QUAY_USERNAME}" --password-stdin
 
-      - name: Snapshot latest and add commit tags
+      - name: Snapshot branch images and add commit tags
         env:
+          UPSTREAM_BRANCH: ${{ inputs.upstream_branch }}
           VARIANT: ${{ inputs.variant }}
           PUBLISH: ${{ inputs.publish }}
         run: |
           set -euo pipefail
-          args=(--variant "${VARIANT}")
+          args=(--upstream-branch "${UPSTREAM_BRANCH}" --variant "${VARIANT}")
           if [[ "${PUBLISH}" == "true" ]]; then
             args+=(--publish)
           fi
