@@ -14,9 +14,10 @@ historical references. The build publishes updates to the branch tags above.
 
 ## Triggering
 
-[The workflow](.github/workflows/build-vime-npu.yml) polls the upstream
-`ascend` branch once per day at 18:17 UTC (02:17 Asia/Shanghai) for A2, A3,
-and A5. For manual runs, select `upstream_branch=ascend` or `main`, and
+[The workflow](.github/workflows/build-vime-npu.yml) polls both upstream
+branches (`ascend` and `main`) once per day at 18:17 UTC
+(02:17 Asia/Shanghai) for A2, A3, and A5. For manual runs, select
+`upstream_branch=ascend` or `main`, and
 `variant=a2`, `a3`, `a5`, or `all`. The defaults are `ascend` and `all`.
 Building `main` requires `docker/Dockerfile.npu` on that branch.
 

@@ -80,9 +80,21 @@ class WorkflowContractTests(unittest.TestCase):
             ))
         self.assertIn('--upstream-branch "${UPSTREAM_BRANCH}"', tag_workflow)
 
-    def test_scheduled_build_branch_is_ascend_and_target_includes_branch(self) -> None:
+    def test_scheduled_builds_include_both_branches_and_manual_builds_select_one(self) -> None:
+        selection = re.search(
+            r"upstream_branch: .*fromJSON\('([^']+)'\)"
+            r"\[github\.event_name == 'workflow_dispatch' && \(inputs\.upstream_branch \|\| 'ascend'\) \|\| 'scheduled'\]",
+            self.workflow(),
+        )
+        self.assertIsNotNone(selection, "scheduled builds must cover both upstream branches")
+        self.assertEqual(json.loads(selection.group(1)), {
+            "scheduled": ["ascend", "main"],
+            "ascend": ["ascend"],
+            "main": ["main"],
+        })
+
+    def test_target_tag_includes_the_selected_branch(self) -> None:
         workflow = self.workflow()
-        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.upstream_branch || 'ascend'", workflow)
         self.assertIn("UPSTREAM_BRANCH: ${{ matrix.upstream_branch }}", workflow)
         self.assertIn("TARGET_TAG: ${{ format('{0}-{1}', matrix.upstream_branch, matrix.variant) }}", workflow)
         self.assertNotRegex(workflow, r"vime(?:-a[235])?-latest")
