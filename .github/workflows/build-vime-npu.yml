@@ -4,11 +4,12 @@ on:
   workflow_dispatch:
     inputs:
       upstream_branch:
-        description: Source branch in vllm-project/vime
+        description: Source branch in vllm-project/vime (all builds both)
         required: true
         type: choice
         default: ascend
         options:
+          - all
           - ascend
           - main
       variant:
@@ -37,7 +38,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        upstream_branch: ${{ fromJSON('{"scheduled":["ascend","main"],"ascend":["ascend"],"main":["main"]}')[github.event_name == 'workflow_dispatch' && (inputs.upstream_branch || 'ascend') || 'scheduled'] }}
+        upstream_branch: ${{ fromJSON('{"all":["ascend","main"],"ascend":["ascend"],"main":["main"]}')[github.event_name == 'workflow_dispatch' && (inputs.upstream_branch || 'ascend') || 'all'] }}
         variant: ${{ fromJSON('{"all":["a2","a3","a5"],"a2":["a2"],"a3":["a3"],"a5":["a5"]}')[github.event_name == 'workflow_dispatch' && inputs.variant || 'all'] }}
     concurrency:
       group: vime-npu-image-publish-${{ matrix.upstream_branch }}-${{ matrix.variant }}

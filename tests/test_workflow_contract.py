@@ -71,24 +71,28 @@ class WorkflowContractTests(unittest.TestCase):
 
     def test_both_vime_workflows_offer_manual_branch_selection(self) -> None:
         tag_workflow = (ROOT / ".github/workflows/tag-vime-commit.yml").read_text()
-        for workflow in (self.workflow(), tag_workflow):
+        for workflow, options in (
+            (self.workflow(), ("all", "ascend", "main")),
+            (tag_workflow, ("ascend", "main")),
+        ):
+            expected_options = "".join(f"          - {option}\n" for option in options)
             self.assertIsNotNone(re.search(
                 r"\n      upstream_branch:\n(?:        [^\n]+\n)*?"
                 r"        type: choice\n        default: ascend\n"
-                r"        options:\n          - ascend\n          - main\n",
+                r"        options:\n" + re.escape(expected_options),
                 workflow,
             ))
         self.assertIn('--upstream-branch "${UPSTREAM_BRANCH}"', tag_workflow)
 
-    def test_scheduled_builds_include_both_branches_and_manual_builds_select_one(self) -> None:
+    def test_scheduled_and_manual_all_select_both_branches(self) -> None:
         selection = re.search(
             r"upstream_branch: .*fromJSON\('([^']+)'\)"
-            r"\[github\.event_name == 'workflow_dispatch' && \(inputs\.upstream_branch \|\| 'ascend'\) \|\| 'scheduled'\]",
+            r"\[github\.event_name == 'workflow_dispatch' && \(inputs\.upstream_branch \|\| 'ascend'\) \|\| 'all'\]",
             self.workflow(),
         )
         self.assertIsNotNone(selection, "scheduled builds must cover both upstream branches")
         self.assertEqual(json.loads(selection.group(1)), {
-            "scheduled": ["ascend", "main"],
+            "all": ["ascend", "main"],
             "ascend": ["ascend"],
             "main": ["main"],
         })
